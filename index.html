@@ -165,18 +165,30 @@ h3{margin:0 0 12px;font-weight:800;font-size:clamp(16px,2vw,19px);letter-spacing
 button.btn.ins-entrar{margin:0;flex:0 0 auto;padding:12px 28px;font-size:15px}
 .ins-pie{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px 14px;padding:12px 16px;background:#e5ff00;color:#062a4d;font-weight:800;font-size:13px;line-height:1.3;border-radius:0 0 18px 18px;border:1px solid #eaff33;border-top:0}
 #ins-box{margin-top:16px}
+
+/* ---- Barra de carga, bloqueo de doble pulsación y aviso sin conexión ---- */
+#barra-carga{position:fixed;top:0;left:0;right:0;height:3px;z-index:9999;pointer-events:none;opacity:0;transition:opacity .15s;background:linear-gradient(90deg,transparent,#e5ff00,transparent) no-repeat;background-size:40% 100%;animation:pn-carga 1.1s linear infinite}
+body.ocupado #barra-carga{opacity:1;transition-delay:.25s}
+body.ocupado #app button,body.ocupado nav button{cursor:progress}
+@keyframes pn-carga{from{background-position:-40% 0}to{background-position:140% 0}}
+#sin-red{display:none;position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom,0));z-index:9998;padding:10px 14px;border-radius:12px;background:#7a1020;color:#fff;font-weight:700;font-size:13px;text-align:center;box-shadow:0 6px 18px rgba(0,0,0,.35)}
+body.offline #sin-red{display:block}
+button:disabled{opacity:.55;cursor:not-allowed}
+@media (prefers-reduced-motion:reduce){#barra-carga{animation:none;background:#e5ff00}*{scroll-behavior:auto!important}}
 </style>
 </head>
 <body>
 <div id="barra-superior">
 <header>
 <picture><source srcset="logo-padnet.webp" type="image/webp"><img src="logo-padnet.png" width="660" height="299" alt="PADNET" style="height:68px;width:auto;display:block;transform:scaleX(1.38);transform-origin:left center"></picture>
-<div style="flex:0 1 auto;min-width:0;max-width:62%;margin-left:auto;text-align:right"><div id="ginfo" class="msg"></div><div class="msg" style="font-size:10px;opacity:.6">v2026-10-10-dis40</div></div>
+<div style="flex:0 1 auto;min-width:0;max-width:62%;margin-left:auto;text-align:right"><div id="ginfo" class="msg"></div><div class="msg" style="font-size:10px;opacity:.6">v2026-10-10-dis41</div></div>
 </header>
 <nav id="nav"></nav>
 </div>
 <main id="app"><div class="card"><div class="msg">Cargando PADNET…</div></div></main>
 <div id="modal-root"></div>
+<div id="barra-carga" aria-hidden="true"></div>
+<div id="sin-red" role="status" aria-live="polite">Sin conexión a internet. Lo que guardes no se registrará hasta que vuelva la señal.</div>
 <script>
 let db=null, gid=null, group=null, me=null, isAdmin=false, adminPerfil=null;
 
@@ -207,18 +219,59 @@ function decodificar(v){
   }
   return v;
 }
+// Caché de lecturas mientras se dibuja una pantalla: evita leer dos veces lo mismo y permite
+// precargar una semana completa con una sola consulta. Se vacía al empezar cada pantalla y con cada escritura,
+// y nunca se usa en los guardados (solo mientras se dibuja), así que no muestra datos viejos al guardar.
+const cacheLect={docs:new Map(), cols:new Map(), pref:[]};
+let enRender=0;
+function vaciarCache(){ cacheLect.docs.clear(); cacheLect.cols.clear(); cacheLect.pref.length=0; }
+function snapDoc(id,existe,datos){ return {exists:existe, id, data:()=>existe?datos:undefined}; }
 function crearDbFirestore(firestore){
-  const envDoc=ref=>({
-    async get(){ const s=await ref.get(); return {exists:s.exists, id:s.id, data:()=>s.exists?decodificar(s.data()):undefined}; },
-    async set(d){ return ref.set(codificar(d)); },
-    async delete(){ return ref.delete(); }
-  });
+  const FP=firebase.firestore.FieldPath;
+  const envDoc=path=>{ const ref=firestore.doc(path); return {
+    async get(){
+      if(enRender){
+        if(cacheLect.docs.has(path)) return cacheLect.docs.get(path);
+        if(cacheLect.pref.some(p=>path.startsWith(p))) return snapDoc(path.split("/").pop(),false);
+      }
+      const s=await ref.get(), r=snapDoc(s.id,s.exists,s.exists?decodificar(s.data()):undefined);
+      if(enRender) cacheLect.docs.set(path,r);
+      return r;
+    },
+    async set(d){ vaciarCache(); return ref.set(codificar(d)); },
+    async delete(){ vaciarCache(); return ref.delete(); }
+  }; };
+  const leerCol=async(path,prefijo)=>{
+    let q=firestore.collection(path);
+    if(prefijo) q=q.where(FP.documentId(),">=",prefijo).where(FP.documentId(),"<",prefijo+"\uf8ff");
+    const r=await q.get();
+    const docs=r.docs.map(d=>({id:d.id, exists:true, data:(v=>()=>v)(decodificar(d.data()))}));
+    return {docs, size:docs.length, empty:!docs.length};
+  };
   return {
-    doc:path=>envDoc(firestore.doc(path)),
+    doc:envDoc,
     collection:path=>({ async get(){
-      const q=await firestore.collection(path).get();
-      return {docs:q.docs.map(d=>({id:d.id, exists:true, data:()=>decodificar(d.data())})), size:q.size, empty:q.empty};
-    }})
+      if(enRender && cacheLect.cols.has(path)) return cacheLect.cols.get(path);
+      const r=await leerCol(path); if(enRender) cacheLect.cols.set(path,r); return r;
+    }}),
+    // Solo los documentos cuyo ID empieza con `prefijo` (por ejemplo, una semana: "2026-11-23_")
+    coleccionPrefijo:(path,prefijo)=>leerCol(path,prefijo),
+    // Deja en caché los documentos de una semana para que la pantalla no espere a la red día por día
+    async precargar(path,prefijo){
+      if(!enRender) return;
+      const r=await leerCol(path,prefijo);
+      r.docs.forEach(d=>cacheLect.docs.set(`${path}/${d.id}`,snapDoc(d.id,true,d.data())));
+      cacheLect.pref.push(`${path}/${prefijo}`);
+    },
+    // Lee y escribe varios documentos como UNA operación: se guarda todo o nada. Si otra persona
+    // guarda al mismo tiempo, Firestore repite la operación con los datos más recientes.
+    async transaccion(fn){
+      vaciarCache();
+      return firestore.runTransaction(t=>fn({
+        async get(path){ const s=await t.get(firestore.doc(path)); return snapDoc(s.id,s.exists,s.exists?decodificar(s.data()):undefined); },
+        set(path,d){ t.set(firestore.doc(path),codificar(d)); }
+      }));
+    }
   };
 }
 
@@ -405,6 +458,11 @@ function nav(){
 }
 
 async function render(){
+  enRender++; vaciarCache(); marcarTrabajo(1);
+  try{ await renderPantalla(); }
+  finally{ enRender--; if(!enRender) vaciarCache(); marcarTrabajo(-1); }
+}
+async function renderPantalla(){
   nav();
   const tab = location.hash.slice(1) || "inicio";
   const app = document.getElementById("app");
@@ -549,70 +607,6 @@ async function cambiarEstadoGrupo(id,estado){
   cargarListaGrupos();
 }
 
-async function recopilarGrupo(id){
-  const out={grupo:null,jugadores:[],reservas:[],partidos:[],stats:[]};
-  const gSnap=await db.doc(`groups/${id}`).get();
-  out.grupo=gSnap.exists?{id,...gSnap.data()}:null;
-  for(const sub of ["jugadores","reservas","partidos","stats"]){
-    const snap=await db.collection(`groups/${id}/${sub}`).get();
-    out[sub]=snap.docs.map(d=>({id:d.id,...d.data()}));
-  }
-  return out;
-}
-
-async function exportarDatosGrupo(target){
-  target=target||gid;
-  if(!target){ appAlert("Selecciona un grupo primero.",true); return; }
-  try{
-    const grupos=[]; let administradores=[];
-    if(target==="*"){
-      const gs=await db.collection("groups").get();
-      for(const g of gs.docs) grupos.push(await recopilarGrupo(g.id));
-      const as=await db.collection("administradores").get();
-      administradores=as.docs.map(d=>({id:d.id,...d.data()}));
-    } else grupos.push(await recopilarGrupo(target));
-    const data={formato:2,exportado:new Date().toISOString(),grupos,administradores};
-    const nombre=target==="*"?"padnet-todos-backup.json":`padnet-${target}-backup.json`;
-    const blob=new Blob([JSON.stringify(data,null,2)],{type:"application/json"});
-    const url=URL.createObjectURL(blob);
-    const a=document.createElement("a");
-    a.href=url; a.download=nombre;
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    appAlert(`Respaldo listo: ${grupos.length} grupo(s) y ${administradores.length} perfil(es) de administrador.`);
-  }catch(err){
-    appAlert("No se pudo generar el respaldo: "+((err&&err.message)||err),true);
-  }
-}
-
-async function importarDatosGrupo(input){
-  const file=input.files[0]; if(!file) return;
-  try{
-    const data=JSON.parse(await file.text());
-    const grupos=data.grupos||(data.grupo?[{grupo:data.grupo,jugadores:data.jugadores,reservas:data.reservas,partidos:data.partidos,stats:data.stats}]:[]);
-    const admins=data.administradores||[];
-    if(!grupos.length&&!admins.length){ appAlert("El archivo no contiene grupos ni perfiles reconocibles.",true); input.value=""; return; }
-    const existentes=[];
-    for(const g of grupos){ if(g.grupo){ const s=await db.doc(`groups/${g.grupo.id}`).get(); if(s.exists) existentes.push(g.grupo.id); } }
-    const msg=`Se restaurarán ${grupos.length} grupo(s) y ${admins.length} perfil(es) de administrador, cada uno con su mismo ID.`+(existentes.length?`\n\nYa existen y se actualizarán con los datos del respaldo: ${existentes.join(", ")}.`:"");
-    if(!(await appConfirm(msg))){ input.value=""; return; }
-    for(const g of grupos){
-      if(!g.grupo) continue;
-      const id=g.grupo.id; const {id:_x,...gdata}=g.grupo;
-      await db.doc(`groups/${id}`).set(gdata);
-      for(const sub of ["jugadores","reservas","partidos","stats"]){
-        for(const doc of (g[sub]||[])){ const {id:did,...ddata}=doc; await db.doc(`groups/${id}/${sub}/${did}`).set(ddata); }
-      }
-    }
-    for(const a of admins){ const {id:aid,...adata}=a; await db.doc(`administradores/${aid}`).set(adata); }
-    input.value="";
-    appAlert(`Listo: se restauraron ${grupos.length} grupo(s) y ${admins.length} perfil(es) de administrador.`);
-    render();
-  }catch(err){
-    appAlert("No se pudo importar el archivo: "+((err&&err.message)||err),true);
-  }
-}
-
 async function borrarGrupoCompleto(id){
   if(!configDesbloqueado) return;
   if(!(await appConfirm(`¿Borrar por completo el grupo ${id}? Esto eliminará jugadores, reservas, partidos y estadísticas. Esta acción no se puede deshacer.`))) return;
@@ -733,10 +727,12 @@ function bloquePartido(s,pd,jugadores){
 async function renderPartidos(){
   const app=document.getElementById("app");
   const wk=weekKey(), cal=fechasSemana(wk);
-  const gs=await db.doc(`groups/${gid}`).get(); const horariosList=(gs.exists?gs.data().horarios:null)||[];
-  const jugadores=await cargarJugadores();
-  const rmap={}; (await db.collection(`groups/${gid}/reservas`).get()).docs.forEach(d=>{ rmap[d.id]=d.data(); });
-  const pmap={}; (await db.collection(`groups/${gid}/partidos`).get()).docs.forEach(d=>{ pmap[d.id]=d.data(); });
+  // Todo en paralelo, y solo la semana que se muestra (antes se descargaba el historial completo del grupo)
+  const [gs,jugadores,rsem,psem]=await Promise.all([db.doc(`groups/${gid}`).get(), cargarJugadores(),
+    db.coleccionPrefijo(`groups/${gid}/reservas`,wk+"_"), db.coleccionPrefijo(`groups/${gid}/partidos`,wk+"_")]);
+  const horariosList=(gs.exists?gs.data().horarios:null)||[];
+  const rmap={}; rsem.docs.forEach(d=>{ rmap[d.id]=d.data(); });
+  const pmap={}; psem.docs.forEach(d=>{ pmap[d.id]=d.data(); });
   const hoy=new Date(), iHoy=cal.findIndex(c=>c.fecha.toDateString()===hoy.toDateString());
   if(ptIdx===null||ptIdx>6) ptIdx=iHoy>=0?iHoy:0;
   const paneles=cal.map((c,i)=>{
@@ -1202,8 +1198,9 @@ async function renderReservas(){
   const app=document.getElementById("app");
   const wk=weekKey();
   const cal=fechasSemana(wk);
-  const jugadores=await cargarJugadores();
-  const gSnap=await db.doc(`groups/${gid}`).get();
+  // Una sola consulta por colección para toda la semana, en paralelo (antes: una lectura por día, una tras otra)
+  const [jugadores,gSnap]=await Promise.all([cargarJugadores(), db.doc(`groups/${gid}`).get(),
+    db.precargar(`groups/${gid}/reservas`,wk+"_"), db.precargar(`groups/${gid}/partidos`,wk+"_")]);
   const horarios=(gSnap.exists?gSnap.data().horarios:null)||[];
   const nombreHeader=`<div class="card"><b>${isAdmin?'Administrador':(me?`${me.nombre} ${me.apellidos||''}`.trim():'')}</b></div>`;
   let inscHtml="";
@@ -1384,13 +1381,6 @@ function calcAcumuladoGrupal(rondas){
   for(const rd of rondas){ for(const ck of ['cancha1','cancha2']){ const c=rd[ck]; if(c) sumaCanchaAcc(acc,c.a,c.b,c); } }
   return acc;
 }
-async function actualizarStatsGrupal(parejas, rondas){
-  const acc=calcAcumuladoGrupal(rondas);
-  for(const idx of Object.keys(acc)){
-    const pr=parejas[idx];
-    for(const rut of pr){ if(rut) await sumarStats(rut, acc[idx].s, acc[idx].j, acc[idx].jp, 1, psDeAcc(acc[idx])); }
-  }
-}
 
 // ¿A qué cuadrangular (0 o 1) de un octogonal pertenece el jugador? -1 si no está asignado
 function grupoOctoDeJugador(parejas){
@@ -1410,13 +1400,6 @@ function sesionActiva(c,hi,horarios){
   return ahora.getHours()*60+ahora.getMinutes()>=hh*60+(mm||0)-ANTICIPO_MIN;
 }
 // Borrar la ronda r deja esa ronda pendiente y elimina las siguientes (dependen de sus resultados); la ronda 1 reinicia todo
-async function revertirStatsGrupal(parejas,rondas){
-  const acc=calcAcumuladoGrupal(rondas);
-  for(const idx of Object.keys(acc)){
-    const pr=parejas[idx], a=acc[idx];
-    for(const rut of pr){ if(rut) await restarStats(rut,a.s,a.j,a.jp,1,psDeAcc(a)); }
-  }
-}
 // Borrar un set en partidos individuales / una cancha en el Hexagonal: se guarda de nuevo y la estadística se recalcula
 async function borrarSet(wk,dia,nPartidos,nSets,p,si){
   if(!(await appConfirm(`¿Borrar el resultado del Set ${si+1} del partido ${p+1}? La estadística se ajustará.`))) return;
@@ -1454,30 +1437,31 @@ function borrarCanchaEn(rondas,r,c){
   return rs;
 }
 const partesGrupal=(data,g)=>g===null?data.parejas:data.parejas.slice(g*4,g*4+4);
+function conRondas(data,g,rondas){
+  if(g===null) return {...data,rondas};
+  const ro=[(data.rondasOcto||[])[0]||null,(data.rondasOcto||[])[1]||null]; ro[g]=rondas; return {...data,rondasOcto:ro};
+}
+const rondasDe=(data,g)=>g===null?(data.rondas||null):((data.rondasOcto||[])[g]||null);
 async function guardarCanchaGrupal(wk,dia,g,r,c,idp){
-  const ref=db.doc(`groups/${gid}/partidos/${wk}_${diaKey(dia)}`);
-  const data=(await ref.get()).data()||{};
-  if(g!==null && !puedeGrupoOcto(data,g)){ appAlert("Solo puedes anotar resultados de tu propio cuadrangular.",true); return; }
   const ja=+document.getElementById(`${idp}-c${c}a-${dia}`).value, jb=+document.getElementById(`${idp}-c${c}b-${dia}`).value;
   const err=validarCancha(ja,jb); if(err){ appAlert(err,true); return; }
-  const actuales=g===null?(data.rondas||null):((data.rondasOcto||[])[g]||null);
-  const res=guardarCanchaEn(actuales,r,c,ja,jb); if(res.error){ appAlert(res.error,true); render(); return; }
-  if(g===null) await ref.set({...data,rondas:res.rondas});
-  else { const ro=[(data.rondasOcto||[])[0]||null,(data.rondasOcto||[])[1]||null]; ro[g]=res.rondas; await ref.set({...data,rondasOcto:ro}); }
-  if(res.final) await actualizarStatsGrupal(partesGrupal(data,g),res.rondas);
-  render();
+  await guardarPartidoTx(`groups/${gid}/partidos/${wk}_${diaKey(dia)}`, data=>{
+    if(g!==null && !puedeGrupoOcto(data,g)) throw new AvisoUsuario("Solo puedes anotar resultados de tu propio cuadrangular.");
+    const res=guardarCanchaEn(rondasDe(data,g),r,c,ja,jb); if(res.error) throw new AvisoUsuario(res.error);
+    return {data:conRondas(data,g,res.rondas), ops:res.final?opsDeAcc(calcAcumuladoGrupal(res.rondas),partesGrupal(data,g),1):[]};
+  });
 }
 async function borrarCanchaGrupal(wk,dia,g,r,c){
-  const ref=db.doc(`groups/${gid}/partidos/${wk}_${diaKey(dia)}`);
-  const data=(await ref.get()).data()||{};
-  if(g!==null && !puedeGrupoOcto(data,g)){ appAlert("Solo puedes borrar resultados de tu propio cuadrangular.",true); return; }
-  const actuales=g===null?(data.rondas||null):((data.rondasOcto||[])[g]||null); if(!actuales) return;
+  const path=`groups/${gid}/partidos/${wk}_${diaKey(dia)}`;
+  const data0=(await db.doc(path).get()).data()||{};
+  if(g!==null && !puedeGrupoOcto(data0,g)){ appAlert("Solo puedes borrar resultados de tu propio cuadrangular.",true); return; }
+  if(!rondasDe(data0,g)) return;
   if(!(await appConfirm(`¿Borrar el resultado de la Cancha ${c} de la Ronda ${r+1}?`+(r<2?" Si la ronda ya estaba completa, también se borrarán las rondas siguientes.":"")+" La estadística se ajustará."))) return;
-  if(rondasFinal(actuales)) await revertirStatsGrupal(partesGrupal(data,g),actuales);
-  const nuevo=borrarCanchaEn(actuales,r,c);
-  if(g===null) await ref.set({...data,rondas:nuevo});
-  else { const ro=[(data.rondasOcto||[])[0]||null,(data.rondasOcto||[])[1]||null]; ro[g]=nuevo; await ref.set({...data,rondasOcto:ro}); }
-  render();
+  await guardarPartidoTx(path, data=>{
+    const actuales=rondasDe(data,g); if(!actuales) return null;
+    const ops=rondasFinal(actuales)?opsDeAcc(calcAcumuladoGrupal(actuales),partesGrupal(data,g),-1):[];
+    return {data:conRondas(data,g,borrarCanchaEn(actuales,r,c)), ops};
+  });
 }
 function guardarCanchaCuad(wk,dia,r,c){ return guardarCanchaGrupal(wk,dia,null,r,c,r===0?"g":r===1?"g2":"g3"); }
 function borrarCanchaCuad(wk,dia,r,c){ return borrarCanchaGrupal(wk,dia,null,r,c); }
@@ -1487,35 +1471,28 @@ function borrarCanchaOcto(wk,dia,g,r,c){ return borrarCanchaGrupal(wk,dia,g,r,c)
 function hexCanchaGuardada(x){ return !!x && (x.guardada===true || x.ganador!=null); }
 function hexRondaCompleta(res,ri){ return !!res[ri] && res[ri].length>0 && res[ri].every(hexCanchaGuardada); }
 function hexVisible(res,ri){ return ri===0 || hexRondaCompleta(res,ri-1) || (res[ri]||[]).some(hexCanchaGuardada); }
-async function aplicarResultadosHex(ref,data,nuevo){
-  if(data.resultadosHex){
-    const oldAcc=calcAcumuladoHex(data.resultadosHex);
-    for(const idx of Object.keys(oldAcc)){
-      const pr=data.parejas[idx];
-      for(const rut of pr){ if(rut) await restarStats(rut, oldAcc[idx].s, oldAcc[idx].j, oldAcc[idx].jp, 1, psDeAcc(oldAcc[idx])); }
-    }
-  }
-  await ref.set({...data,resultadosHex:nuevo});
-  await actualizarStatsHex(data.parejas,nuevo);
+// Hexagonal: se resta lo que sumaba la tabla anterior y se suma la nueva
+function opsHex(data,nuevo){
+  return [...(data.resultadosHex?opsDeAcc(calcAcumuladoHex(data.resultadosHex),data.parejas,-1):[]), ...opsDeAcc(calcAcumuladoHex(nuevo),data.parejas,1)];
 }
+const hexVacio=()=>HEX_SCHEDULE.map(r=>r.map(()=>({juegosA:0,juegosB:0,ganador:null})));
 async function guardarCanchaHex(wk,dia,ri,ci){
-  const ref=db.doc(`groups/${gid}/partidos/${wk}_${diaKey(dia)}`);
-  const data=(await ref.get()).data()||{};
   const ja=+document.getElementById(`hx-${ri}-${ci}-a-${dia}`).value, jb=+document.getElementById(`hx-${ri}-${ci}-b-${dia}`).value;
   const err=validarCancha(ja,jb); if(err){ appAlert(err,true); return; }
-  const previo=data.resultadosHex||HEX_SCHEDULE.map(r=>r.map(()=>({juegosA:0,juegosB:0,ganador:null})));
-  if(hexCanchaGuardada(previo[ri][ci])){ appAlert(`La cancha ${ci+1} ya fue guardada. Si hay un error, bórrala y vuelve a ingresarla.`,true); render(); return; }
-  const nuevo=previo.map((ronda,rj)=>ronda.map((x,cj)=>(rj===ri&&cj===ci)?{juegosA:ja,juegosB:jb,ganador:resCancha(ja,jb),guardada:true}:x));
-  await aplicarResultadosHex(ref,data,nuevo);
-  render();
+  await guardarPartidoTx(`groups/${gid}/partidos/${wk}_${diaKey(dia)}`, data=>{
+    const previo=data.resultadosHex||hexVacio();
+    if(hexCanchaGuardada(previo[ri][ci])) throw new AvisoUsuario(`La cancha ${ci+1} ya fue guardada. Si hay un error, bórrala y vuelve a ingresarla.`);
+    const nuevo=previo.map((ronda,rj)=>ronda.map((x,cj)=>(rj===ri&&cj===ci)?{juegosA:ja,juegosB:jb,ganador:resCancha(ja,jb),guardada:true}:x));
+    return {data:{...data,resultadosHex:nuevo}, ops:opsHex(data,nuevo)};
+  });
 }
 async function borrarCanchaHex(wk,dia,ri,ci){
   if(!(await appConfirm("¿Borrar el resultado de esta cancha? La estadística se ajustará."))) return;
-  const ref=db.doc(`groups/${gid}/partidos/${wk}_${diaKey(dia)}`);
-  const data=(await ref.get()).data()||{}; if(!data.resultadosHex) return;
-  const nuevo=data.resultadosHex.map((ronda,rj)=>ronda.map((x,cj)=>(rj===ri&&cj===ci)?{juegosA:0,juegosB:0,ganador:null,guardada:false}:x));
-  await aplicarResultadosHex(ref,data,nuevo);
-  render();
+  await guardarPartidoTx(`groups/${gid}/partidos/${wk}_${diaKey(dia)}`, data=>{
+    if(!data.resultadosHex) return null;
+    const nuevo=data.resultadosHex.map((ronda,rj)=>ronda.map((x,cj)=>(rj===ri&&cj===ci)?{juegosA:0,juegosB:0,ganador:null,guardada:false}:x));
+    return {data:{...data,resultadosHex:nuevo}, ops:opsHex(data,nuevo)};
+  });
 }
 function renderBloqueCuadrangular(pn,wk,dia,titulo,rondas,idPfx,opt){
   opt=opt||{};
@@ -1558,10 +1535,9 @@ function renderBloqueCuadrangular(pn,wk,dia,titulo,rondas,idPfx,opt){
 async function renderResultados(){
   const app=document.getElementById("app");
   const wk=isAdmin?weekKey():lunesKey(0);
-  const jugadores=await cargarJugadores();
+  const [jugadores,gSnapR]=await Promise.all([cargarJugadores(), db.doc(`groups/${gid}`).get(), db.precargar(`groups/${gid}/partidos`,wk+"_")]);
   const nom=r=>jugadores[r]?nj(jugadores[r]):(r||'--');
   const cal=fechasSemana(wk);
-  const gSnapR=await db.doc(`groups/${gid}`).get();
   const horariosList=(gSnapR.exists?gSnapR.data().horarios:null)||[];
   let html="";
   for(const diaBase of DIAS){
@@ -1653,37 +1629,34 @@ async function renderResultados(){
 }
 
 async function guardarResultados(wk,dia,nPartidos,nSets){
-  const ref=db.doc(`groups/${gid}/partidos/${wk}_${diaKey(dia)}`);
-  const snap=await ref.get(); const data=snap.data(); const parejas=data.parejas;
-  const oldResultados=data.resultados||[];
+  // Lo que está escrito en pantalla; null = partido de otros jugadores, que no se toca
+  const entradas=[];
   for(let p=0;p<nPartidos;p++){
-    if(!document.getElementById(`s0a-${dia}-${p}`)) continue;   // partido de otros jugadores: no se toca
-    const old=oldResultados[p];
-    if(old && setsDeResultado(old)>0){
-      const pa=parejas[p*2], pb=parejas[p*2+1];
-      const nOld=setsDeResultado(old), gA=old.juegosA||0, gB=old.juegosB||0, wA=old.setsA||0, wB=old.setsB||0;
-      for(const rut of pa){ if(rut) await restarStats(rut,wA,gA,gB,1,{n:nOld,g:gA,p:gB,w:wA,l:wB,pts:ptsSets(old,'a')}); }
-      for(const rut of pb){ if(rut) await restarStats(rut,wB,gB,gA,1,{n:nOld,g:gB,p:gA,w:wB,l:wA,pts:ptsSets(old,'b')}); }
-    }
+    if(!document.getElementById(`s0a-${dia}-${p}`)){ entradas.push(null); continue; }
+    const sets=[];
+    for(let si=0;si<nSets;si++) sets.push({a:+document.getElementById(`s${si}a-${dia}-${p}`).value||0, b:+document.getElementById(`s${si}b-${dia}-${p}`).value||0});
+    entradas.push(sets);
   }
-  const resultados=[];
-  for(let p=0;p<nPartidos;p++){
-    if(!document.getElementById(`s0a-${dia}-${p}`)){ resultados.push(oldResultados[p]||null); continue; }
-    const sets=[]; let setsA=0,setsB=0,juegosA=0,juegosB=0,jugados=0;
-    for(let si=0;si<nSets;si++){
-      const a=+document.getElementById(`s${si}a-${dia}-${p}`).value||0;
-      const b=+document.getElementById(`s${si}b-${dia}-${p}`).value||0;
-      sets.push({a,b}); juegosA+=a; juegosB+=b;
-      if(a!==b || a>0 || b>0){ jugados++; if(a>b) setsA++; else if(b>a) setsB++; }
+  await guardarPartidoTx(`groups/${gid}/partidos/${wk}_${diaKey(dia)}`, data=>{
+    const parejas=data.parejas||[], old=data.resultados||[], ops=[], resultados=[];
+    for(let p=0;p<nPartidos;p++){
+      if(!entradas[p]){ resultados.push(old[p]||null); continue; }
+      const pa=parejas[p*2]||[], pb=parejas[p*2+1]||[], o=old[p];
+      if(o && setsDeResultado(o)>0){
+        const nO=setsDeResultado(o), gA=o.juegosA||0, gB=o.juegosB||0, wA=o.setsA||0, wB=o.setsB||0;
+        pa.forEach(rut=>{ if(rut) ops.push(opStats(rut,-1,wA,gA,gB,1,{n:nO,g:gA,p:gB,w:wA,l:wB,pts:ptsSets(o,'a')})); });
+        pb.forEach(rut=>{ if(rut) ops.push(opStats(rut,-1,wB,gB,gA,1,{n:nO,g:gB,p:gA,w:wB,l:wA,pts:ptsSets(o,'b')})); });
+      }
+      const sets=entradas[p]; let setsA=0,setsB=0,juegosA=0,juegosB=0,jugados=0;
+      for(const {a,b} of sets){ juegosA+=a; juegosB+=b; if(a!==b||a>0||b>0){ jugados++; if(a>b) setsA++; else if(b>a) setsB++; } }
+      resultados.push({sets,setsA,setsB,juegosA,juegosB,ganador:setsA>setsB?'A':setsB>setsA?'B':null,nSets:jugados});
+      if(jugados>0){
+        pa.forEach(rut=>{ if(rut) ops.push(opStats(rut,1,setsA,juegosA,juegosB,1,{n:jugados,g:juegosA,p:juegosB,w:setsA,l:setsB,pts:ptsSets({sets},'a')})); });
+        pb.forEach(rut=>{ if(rut) ops.push(opStats(rut,1,setsB,juegosB,juegosA,1,{n:jugados,g:juegosB,p:juegosA,w:setsB,l:setsA,pts:ptsSets({sets},'b')})); });
+      }
     }
-    let ganador = setsA>setsB?'A':setsB>setsA?'B':null;
-    resultados.push({sets,setsA,setsB,juegosA,juegosB,ganador,nSets:jugados});
-    const pa=parejas[p*2], pb=parejas[p*2+1];
-    if(jugados>0) for(const rut of pa){ if(rut) await sumarStats(rut,setsA,juegosA,juegosB,1,{n:jugados,g:juegosA,p:juegosB,w:setsA,l:setsB,pts:ptsSets({sets},'a')}); }
-    if(jugados>0) for(const rut of pb){ if(rut) await sumarStats(rut,setsB,juegosB,juegosA,1,{n:jugados,g:juegosB,p:juegosA,w:setsB,l:setsA,pts:ptsSets({sets},'b')}); }
-  }
-  await ref.set({...data,parejas,resultados});
-  render();
+    return {data:{...data,parejas,resultados}, ops};
+  });
 }
 
 function calcAcumuladoHex(resultadosHex){
@@ -1695,33 +1668,44 @@ function calcAcumuladoHex(resultadosHex){
   });
   return acc;
 }
-async function actualizarStatsHex(parejas, resultadosHex){
-  const acc=calcAcumuladoHex(resultadosHex);
-  for(const idx of Object.keys(acc)){
-    const pr=parejas[idx];
-    for(const rut of pr){ if(rut) await sumarStats(rut, acc[idx].s, acc[idx].j, acc[idx].jp, 1, psDeAcc(acc[idx])); }
-  }
-}
 
-async function sumarStats(rut,sets,juegos,juegosPerdidos,nPartidos,ps){
-  if(esComodin(rut)) return;   // los comodines no tienen estadística
-  nPartidos=nPartidos||1; ps=ps||{n:0,g:0,p:0,w:0,l:0,pts:0};
-  const ref=db.doc(`groups/${gid}/stats/${rut}`);
-  const s=await ref.get();
-  const cur=s.exists?s.data():{sets:0,juegos:0,partidos:0,juegosPerdidos:0,puntos:0,psV:2,psN:0,psG:0,psP:0,psW:0,psL:0};
-  const nuevo={sets:cur.sets+sets, juegos:cur.juegos+juegos, juegosPerdidos:(cur.juegosPerdidos||0)+juegosPerdidos, partidos:cur.partidos+nPartidos, puntos:(cur.puntos||0)+(ps.pts||0)};
-  if(cur.psV===2){ nuevo.psV=2; nuevo.psN=(cur.psN||0)+ps.n; nuevo.psG=(cur.psG||0)+ps.g; nuevo.psP=(cur.psP||0)+ps.p; nuevo.psW=(cur.psW||0)+(ps.w||0); nuevo.psL=(cur.psL||0)+(ps.l||0); }
-  await ref.set(nuevo);
+// ---- Estadísticas: cada cambio se guarda junto con el resultado, en una sola transacción ----
+const statsVacias=()=>({sets:0,juegos:0,partidos:0,juegosPerdidos:0,puntos:0,psV:2,psN:0,psG:0,psP:0,psW:0,psL:0});
+// Un cambio de estadística de un jugador: signo +1 suma, -1 resta (sin bajar de 0)
+function opStats(rut,signo,sets,juegos,jp,n,ps){ return {rut,signo,sets,juegos,jp,n:n||1,ps:ps||{n:0,g:0,p:0,w:0,l:0,pts:0}}; }
+function opsDeAcc(acc,parejas,signo){
+  const ops=[];
+  for(const idx of Object.keys(acc)){ const a=acc[idx]; for(const rut of (parejas[idx]||[])) if(rut) ops.push(opStats(rut,signo,a.s,a.j,a.jp,1,psDeAcc(a))); }
+  return ops;
 }
-async function restarStats(rut,sets,juegos,juegosPerdidos,nPartidos,ps){
-  if(esComodin(rut)) return;
-  nPartidos=nPartidos||1; ps=ps||{n:0,g:0,p:0,w:0,l:0,pts:0};
-  const ref=db.doc(`groups/${gid}/stats/${rut}`);
-  const s=await ref.get();
-  const cur=s.exists?s.data():{sets:0,juegos:0,partidos:0,juegosPerdidos:0,puntos:0,psV:2,psN:0,psG:0,psP:0,psW:0,psL:0};
-  const nuevo={sets:Math.max(0,cur.sets-sets), juegos:Math.max(0,cur.juegos-juegos), juegosPerdidos:Math.max(0,(cur.juegosPerdidos||0)-juegosPerdidos), partidos:Math.max(0,cur.partidos-nPartidos), puntos:Math.max(0,(cur.puntos||0)-(ps.pts||0))};
-  if(cur.psV===2){ nuevo.psV=2; nuevo.psN=Math.max(0,(cur.psN||0)-ps.n); nuevo.psG=Math.max(0,(cur.psG||0)-ps.g); nuevo.psP=Math.max(0,(cur.psP||0)-ps.p); nuevo.psW=Math.max(0,(cur.psW||0)-(ps.w||0)); nuevo.psL=Math.max(0,(cur.psL||0)-(ps.l||0)); }
-  await ref.set(nuevo);
+function aplicarOp(cur,o){
+  const f=o.signo>0?((x,y)=>x+y):((x,y)=>Math.max(0,x-y)), ps=o.ps;
+  const n={sets:f(cur.sets||0,o.sets), juegos:f(cur.juegos||0,o.juegos), juegosPerdidos:f(cur.juegosPerdidos||0,o.jp), partidos:f(cur.partidos||0,o.n), puntos:f(cur.puntos||0,ps.pts||0)};
+  if(cur.psV===2){ n.psV=2; n.psN=f(cur.psN||0,ps.n||0); n.psG=f(cur.psG||0,ps.g||0); n.psP=f(cur.psP||0,ps.p||0); n.psW=f(cur.psW||0,ps.w||0); n.psL=f(cur.psL||0,ps.l||0); }
+  return n;
+}
+// Aviso para la persona (no es una falla): se muestra tal cual y no se guarda nada
+class AvisoUsuario extends Error{}
+// Lee el partido, calcula el cambio con `calcular(datos)` → {data, ops} (o null si no hay nada que hacer)
+// y guarda el partido y las estadísticas afectadas en UNA transacción.
+async function guardarPartidoTx(path,calcular){
+  try{
+    await db.transaccion(async tx=>{
+      const snap=await tx.get(path);
+      const r=calcular(snap.exists?snap.data():{});
+      if(!r) return;
+      const ruts=[...new Set(r.ops.map(o=>o.rut).filter(x=>x&&!esComodin(x)))];
+      const snaps=await Promise.all(ruts.map(rut=>tx.get(`groups/${gid}/stats/${rut}`)));
+      const cur={}; ruts.forEach((rut,i)=>{ cur[rut]=snaps[i].exists?snaps[i].data():statsVacias(); });
+      for(const o of r.ops) if(cur[o.rut]) cur[o.rut]=aplicarOp(cur[o.rut],o);
+      tx.set(path,r.data);
+      ruts.forEach(rut=>tx.set(`groups/${gid}/stats/${rut}`,cur[rut]));
+    });
+  }catch(e){
+    if(e instanceof AvisoUsuario) appAlert(e.message,true);
+    else throw e;
+  }
+  render();
 }
 
 async function renderStats(){
@@ -1864,12 +1848,41 @@ async function mostrarStat(){
     </div>`;
 }
 window.addEventListener("hashchange",render);
-window.addEventListener("unhandledrejection", e=>{
-  const r=e.reason, code=(r&&r.code)||"", msg=(r&&r.message)||String(r);
-  if(code==="unavailable"||/client is offline/i.test(msg))
-    appAlert("No se pudo comunicar con la base de datos (Firestore). Revisa tu conexión, o si un bloqueador de anuncios, una VPN o la red bloquea firestore.googleapis.com.\n\nDetalle: "+msg,true);
-  else appAlert("Ocurrió un error: "+msg,true);
-});
+
+// ---- Acciones protegidas: mientras algo se guarda o se carga, los botones no responden (evita guardar dos veces),
+// se muestra una barra de carga arriba y, si falla, un mensaje claro en vez de un error técnico ----
+let trabajando=0;
+function marcarTrabajo(d){
+  trabajando=Math.max(0,trabajando+d);
+  document.body.classList.toggle("ocupado",trabajando>0);
+  const app=document.getElementById("app"); if(app) app.setAttribute("aria-busy",trabajando>0?"true":"false");
+}
+function mensajeErrorRed(e){
+  const code=(e&&e.code)||"", msg=(e&&e.message)||String(e||"");
+  if(!navigator.onLine||code==="unavailable"||/offline|network|Failed to fetch|Tiempo de espera/i.test(msg))
+    return "No hay conexión o la señal es débil, así que no se guardó. Revisa tu conexión e inténtalo de nuevo.";
+  if(code==="permission-denied") return "La base de datos rechazó la operación por falta de permisos.";
+  if(code==="aborted"||code==="failed-precondition") return "Otra persona estaba guardando lo mismo en ese momento. Inténtalo de nuevo.";
+  return "Ocurrió un error: "+msg;
+}
+function protegido(fn){
+  return async function(...args){
+    marcarTrabajo(1);
+    try{ return await fn.apply(this,args); }
+    catch(e){ console.error(e); appAlert(mensajeErrorRed(e),true); }
+    finally{ marcarTrabajo(-1); }
+  };
+}
+["ingresarGrupo","enviarInscripcion","renderSolicitudes","cambiarEstadoGrupo","borrarGrupoCompleto","toggleComodin","reemplazarPorComodin","guardarPerfilGrupo","ingresarPerfilAdmin","crearPerfilAdmin","crearGrupo","guardarHorarios","agregarJugador","editarJugador","borrarJugador","guardarMisDatos","guardarReserva","borrarDia","activarDia","quitarPareja","formarPareja","borrarCanchaHex","guardarCanchaHex","borrarSet","guardarResultados","mostrarStat","borrarStatJugador","guardarCanchaCuad","borrarCanchaCuad","guardarCanchaOcto","borrarCanchaOcto","cerrarSesionAdmin"].forEach(n=>{ if(typeof window[n]==="function") window[n]=protegido(window[n]); });
+// Pulsaciones mientras se trabaja: se ignoran (salvo en los cuadros de confirmación)
+document.addEventListener("click",e=>{
+  if(trabajando>0 && !e.target.closest("#modal-root") && e.target.closest("button,a,label,input[type=checkbox],input[type=radio],select")){
+    e.preventDefault(); e.stopPropagation();
+  }
+},true);
+function estadoRed(){ document.body.classList.toggle("offline",!navigator.onLine); }
+window.addEventListener("online",estadoRed); window.addEventListener("offline",estadoRed); estadoRed();
+window.addEventListener("unhandledrejection", e=>{ console.error(e.reason); appAlert(mensajeErrorRed(e.reason),true); });
 init();
 </script>
 </body>
