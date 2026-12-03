@@ -181,7 +181,7 @@ button:disabled{opacity:.55;cursor:not-allowed}
 <div id="barra-superior">
 <header>
 <picture><source srcset="logo-padnet.webp" type="image/webp"><img src="logo-padnet.png" width="660" height="299" alt="PADNET" style="height:68px;width:auto;display:block;transform:scaleX(1.38);transform-origin:left center"></picture>
-<div style="flex:0 1 auto;min-width:0;max-width:62%;margin-left:auto;text-align:right"><div id="ginfo" class="msg"></div><div class="msg" style="font-size:10px;opacity:.6">v2026-10-10-dis41</div></div>
+<div style="flex:0 1 auto;min-width:0;max-width:62%;margin-left:auto;text-align:right"><div id="ginfo" class="msg"></div><div class="msg" style="font-size:10px;opacity:.6">v2026-10-10-dis42</div></div>
 </header>
 <nav id="nav"></nav>
 </div>
@@ -643,28 +643,42 @@ async function contarJugadores(){   // número de jugadores del grupo SIN los co
   const qs=await db.collection(`groups/${gid}/jugadores`).get();
   return qs.docs.filter(d=>!esComodin(d.data().rut)).length;
 }
-// Quién juega en una sesión: con horarios, quienes marcaron esa hora; sin horarios, todos los inscritos del día
+// ---- Sesiones de un día: los horarios del grupo y, además, las "otras horas" que proponen los jugadores ----
+// Una otra hora se identifica como "o" + HHMM (20:30 -> "Lunes__o2030"). Quienes proponen la misma hora juegan juntos.
+const idOtraHora=h=>"o"+String(h).replace(":","");
+const horaDeId=h=>h&&h[0]==="o"?`${h.slice(1,3)}:${h.slice(3,5)}`:null;
+function sesionesDia(dia,reserva,horarios){
+  const r=reserva||{}, ruts=r.ruts||[], hm=r.horarios||{}, otra=r.otraHora||{};
+  if(!horarios.length) return [{sesion:dia,hora:"",hi:-1,ruts}];
+  const lista=horarios.map((h,hi)=>({sesion:`${dia}__${hi}`,hora:h,hi,ruts:ruts.filter(x=>hm[x]&&hm[x][hi]===true)}));
+  const extra={};
+  for(const x of ruts){ const h=otra[x]; if(h && !horarios.includes(h)) (extra[h]=extra[h]||[]).push(x); }
+  for(const h of Object.keys(extra)) lista.push({sesion:`${dia}__${idOtraHora(h)}`,hora:h,hi:-1,otra:true,ruts:extra[h]});
+  return lista.sort((a,b)=>a.hora.localeCompare(b.hora));
+}
+// Quién juega en una sesión: con horarios, quienes marcaron esa hora (o propusieron esa otra hora); sin horarios, todos los inscritos del día
 async function leerSesion(wk,sesion){
-  const [dia,h]=sesion.split("__"); const hi=h===undefined?-1:+h;
+  const [dia,h]=sesion.split("__"); const otraH=horaDeId(h); const hi=(h===undefined||otraH)?-1:+h;
   const gs=await db.doc(`groups/${gid}`).get(); const nHor=((gs.exists?gs.data().horarios:null)||[]).length;
   const ref=db.doc(`groups/${gid}/reservas/${wk}_${diaKey(dia)}`); const cur=await ref.get();
-  const r=cur.exists?cur.data():{dia}; const ruts=r.ruts||[], hm=r.horarios||{};
-  const enSesion=(hi>=0&&nHor>0)?ruts.filter(x=>hm[x]&&hm[x][hi]===true):ruts;
-  return {dia,hi,nHor,ref,r,ruts,hm,enSesion};
+  const r=cur.exists?cur.data():{dia}; const ruts=r.ruts||[], hm=r.horarios||{}, ot=r.otraHora||{};
+  const enSesion=otraH?ruts.filter(x=>ot[x]===otraH):(hi>=0&&nHor>0)?ruts.filter(x=>hm[x]&&hm[x][hi]===true):ruts;
+  return {dia,hi,otraH,nHor,ref,r,ruts,hm,ot,enSesion};
 }
 async function ajustarReservaSesion(wk,sesion,{quitar,agregar}){
-  const S=await leerSesion(wk,sesion); let ruts=[...S.ruts]; const hm={...S.hm};
+  const S=await leerSesion(wk,sesion); let ruts=[...S.ruts]; const hm={...S.hm}, ot={...S.ot};
+  const sigueInscrito=x=>(hm[x]||[]).some(Boolean)||!!ot[x];
   if(quitar){
-    if(S.hi>=0 && S.nHor>0){
-      const arr=(hm[quitar]||[]).slice(); while(arr.length<S.nHor) arr.push(false); arr[S.hi]=false;
-      if(arr.some(Boolean)) hm[quitar]=arr; else { delete hm[quitar]; ruts=ruts.filter(x=>x!==quitar); }
-    } else { ruts=ruts.filter(x=>x!==quitar); delete hm[quitar]; }
+    if(S.otraH) delete ot[quitar];
+    else if(S.hi>=0 && S.nHor>0){ const arr=(hm[quitar]||[]).slice(); while(arr.length<S.nHor) arr.push(false); arr[S.hi]=false; hm[quitar]=arr; }
+    if(!(S.nHor>0) || !sigueInscrito(quitar)){ ruts=ruts.filter(x=>x!==quitar); delete hm[quitar]; delete ot[quitar]; }
   }
   if(agregar){
     if(!ruts.includes(agregar)) ruts.push(agregar);
-    if(S.hi>=0 && S.nHor>0){ const arr=(hm[agregar]||[]).slice(); while(arr.length<S.nHor) arr.push(false); arr[S.hi]=true; hm[agregar]=arr; }
+    if(S.otraH) ot[agregar]=S.otraH;
+    else if(S.hi>=0 && S.nHor>0){ const arr=(hm[agregar]||[]).slice(); while(arr.length<S.nHor) arr.push(false); arr[S.hi]=true; hm[agregar]=arr; }
   }
-  await S.ref.set({...S.r,dia:S.r.dia||S.dia,ruts,horarios:hm});
+  await S.ref.set({...S.r,dia:S.r.dia||S.dia,ruts,horarios:hm,otraHora:ot});
 }
 function comodinesSesionHtml(wk,sesion,ruts){
   const b=Object.keys(COMODINES).map(r=>{ const dentro=ruts.includes(r);
@@ -737,9 +751,7 @@ async function renderPartidos(){
   if(ptIdx===null||ptIdx>6) ptIdx=iHoy>=0?iHoy:0;
   const paneles=cal.map((c,i)=>{
     const dia=DIAS[i], r=rmap[`${wk}_${diaKey(dia)}`]||{}, ruts=r.ruts||[], hm=r.horarios||{};
-    const sesiones=horariosList.length
-      ?horariosList.map((h,hi)=>({sesion:`${dia}__${hi}`,hora:h,ruts:ruts.filter(x=>hm[x]&&hm[x][hi]===true)}))
-      :[{sesion:dia,hora:"",ruts}];
+    const sesiones=sesionesDia(dia,r,horariosList).map(x=>({...x,hora:x.otra?`${x.hora} (otra hora)`:x.hora}));
     const html=sesiones.filter(x=>x.ruts.length).map(x=>bloquePartido(x,pmap[`${wk}_${diaKey(x.sesion)}`],jugadores)).join("");
     return `<div class="pt-dia" data-etq="${c.label}">${html||'<div class="msg" style="padding:6px 0">No hay partidos este día.</div>'}</div>`;
   });
@@ -1207,17 +1219,22 @@ async function renderReservas(){
   if(me){
     const my=[];
     const myHor=[]; // myHor[i] = [bool horario0, bool horario1] para el día i
+    const myOtra=[]; // myOtra[i] = otra hora propuesta para el día i ("" si no)
     for(let i=0;i<7;i++){
       const dia=DIAS[i];
       const rs=await db.doc(`groups/${gid}/reservas/${wk}_${diaKey(dia)}`).get();
       my.push(rs.exists && (rs.data().ruts||[]).includes(me.rut));
       const horMap=(rs.exists && rs.data().horarios)||{};
       myHor.push(horarios.map((_,h)=> (horMap[me.rut]||[])[h]===true ));
+      myOtra.push((rs.exists && (rs.data().otraHora||{})[me.rut])||"");
     }
     inscHtml=`<div class="card"><h3>Calendario ${weekKey()===lunesKey(0)?'de la semana en curso':'próxima semana'} — ${horarios.length?'marca la hora de cada día que jugarás':'marca los días que jugarás'}</h3>
+      ${horarios.length?`<div class="msg" style="margin-bottom:6px">Si ninguna hora te acomoda, marca <b>Otra hora</b> y elige la que propones. Quienes propongan la misma hora quedan juntos en un partido aparte.</div>`:''}
       ${cal.map((c,i)=>`<div class="chk" style="flex-wrap:wrap;justify-content:space-between;border-bottom:1px solid var(--card-b);padding:8px 0">
         ${horarios.length?`<b>${c.label}</b>`:`<label style="display:flex;align-items:center;gap:8px;margin:0"><input type="checkbox" id="dia-${i}" ${my[i]?'checked':''}> <b>${c.label}</b></label>`}
-        ${horarios.length?`<span style="display:flex;gap:12px">${horarios.map((h,hi)=>`<label class="chk" style="display:inline-flex;margin:0"><input type="checkbox" id="dia-${i}-hor-${hi}" ${myHor[i][hi]?'checked':''}> ${h}</label>`).join("")}</span>`:''}
+        ${horarios.length?`<span style="display:flex;gap:6px 12px;flex-wrap:wrap;align-items:center;justify-content:flex-end">${horarios.map((h,hi)=>`<label class="chk" style="display:inline-flex;margin:0"><input type="checkbox" id="dia-${i}-hor-${hi}" ${myHor[i][hi]?'checked':''}> ${h}</label>`).join("")}
+          <span style="display:inline-flex;align-items:center;gap:6px"><label class="chk" style="display:inline-flex;margin:0"><input type="checkbox" id="dia-${i}-otra" ${myOtra[i]?'checked':''}> Otra hora</label>
+          <select id="dia-${i}-otra-h" aria-label="Otra hora para ${c.label}" style="width:auto;margin:0;padding:6px 8px" onchange="document.getElementById('dia-${i}-otra').checked=true">${horaOptions().map(h=>`<option value="${h}" ${h===(myOtra[i]||'21:00')?'selected':''}>${h}</option>`).join("")}</select></span></span>`:''}
         </div>`).join("")}
       <button class="btn" onclick="guardarReserva('${wk}')">Guardar mi disponibilidad</button><div id="r-msg" class="err"></div></div>`;
   }
@@ -1275,9 +1292,8 @@ async function renderReservas(){
       if(ruts.length>0) diasHtml+=await renderSesionHtml(wk,dia,cLabel,ruts,jugadores,isAdmin);
     } else {
       const bloquesHor=[];
-      for(let h=0;h<horarios.length;h++){
-        const rutsH=ruts.filter(r=>(horMapDia[r]||[])[h]===true);
-        if(rutsH.length>0) bloquesHor.push(await renderSesionHtml(wk,`${dia}__${h}`,`${horarios[h]}`,rutsH,jugadores,isAdmin));
+      for(const se of sesionesDia(dia,rs.exists?rs.data():{},horarios)){
+        if(se.ruts.length>0) bloquesHor.push(await renderSesionHtml(wk,se.sesion,se.otra?`${se.hora} (otra hora)`:se.hora,se.ruts,jugadores,isAdmin));
       }
       if(bloquesHor.length){
         diasHtml+=`<div class="msg" style="margin:10px 0 2px;font-weight:700">${cLabel}</div>`+bloquesHor.join("");
@@ -1291,23 +1307,27 @@ async function renderReservas(){
 
 async function guardarReserva(wk){
   const gSnap=await db.doc(`groups/${gid}`).get();
-  const nHor=((gSnap.exists?gSnap.data().horarios:null)||[]).length;
+  const horas=(gSnap.exists?gSnap.data().horarios:null)||[], nHor=horas.length;
   for(let i=0;i<7;i++){
     const dia=DIAS[i];
     const sel=[]; for(let h=0;h<nHor;h++) sel.push(!!document.getElementById(`dia-${i}-hor-${h}`) && document.getElementById(`dia-${i}-hor-${h}`).checked);
-    const diaEl=document.getElementById(`dia-${i}`);
-    const checked=nHor>0 ? sel.some(Boolean) : !!(diaEl&&diaEl.checked);   // con horarios, basta marcar la hora
+    const diaEl=document.getElementById(`dia-${i}`), otraEl=document.getElementById(`dia-${i}-otra`);
+    let otra=(nHor>0 && otraEl && otraEl.checked)?document.getElementById(`dia-${i}-otra-h`).value:"";
+    if(otra && horas.includes(otra)){ sel[horas.indexOf(otra)]=true; otra=""; }   // si la "otra" hora ya es un horario del grupo, se marca ese
+    const checked=nHor>0 ? (sel.some(Boolean)||!!otra) : !!(diaEl&&diaEl.checked);   // con horarios, basta marcar una hora
     const ref=db.doc(`groups/${gid}/reservas/${wk}_${diaKey(dia)}`);
     const cur=await ref.get();
     let ruts=cur.exists?(cur.data().ruts||[]):[];
     let horariosMap=cur.exists?{...(cur.data().horarios||{})}:{};
+    const otraMap=cur.exists?{...(cur.data().otraHora||{})}:{};
     ruts=ruts.filter(r=>r!==me.rut);
-    delete horariosMap[me.rut];
+    delete horariosMap[me.rut]; delete otraMap[me.rut];
     if(checked){
       ruts.push(me.rut);
       horariosMap[me.rut]=sel;
+      if(otra) otraMap[me.rut]=otra;
     }
-    await ref.set({dia,ruts,horarios:horariosMap});
+    await ref.set({...(cur.exists?cur.data():{}),dia,ruts,horarios:horariosMap,otraHora:otraMap});
   }
   render();
 }
@@ -1392,11 +1412,11 @@ function grupoOctoDeJugador(parejas){
 function puedeGrupoOcto(data,g){ return isAdmin || grupoOctoDeJugador(data.parejas)===g; }
 // Jugadores: solo se muestra el día del partido y desde 1 hora antes de la hora de juego (para que las parejas sepan en qué cancha juegan)
 const ANTICIPO_MIN=60;
-function sesionActiva(c,hi,horarios){
+function sesionActiva(c,hora){
   const ahora=new Date();
   if(c.fecha.toDateString()!==ahora.toDateString()) return false;
-  if(hi<0) return true;
-  const [hh,mm]=(horarios[hi]||"00:00").split(":").map(Number);
+  if(!hora) return true;
+  const [hh,mm]=String(hora).split(":").map(Number);
   return ahora.getHours()*60+ahora.getMinutes()>=hh*60+(mm||0)-ANTICIPO_MIN;
 }
 // Borrar la ronda r deja esa ronda pendiente y elimina las siguientes (dependen de sus resultados); la ronda 1 reinicia todo
@@ -1535,16 +1555,17 @@ function renderBloqueCuadrangular(pn,wk,dia,titulo,rondas,idPfx,opt){
 async function renderResultados(){
   const app=document.getElementById("app");
   const wk=isAdmin?weekKey():lunesKey(0);
-  const [jugadores,gSnapR]=await Promise.all([cargarJugadores(), db.doc(`groups/${gid}`).get(), db.precargar(`groups/${gid}/partidos`,wk+"_")]);
+  const [jugadores,gSnapR]=await Promise.all([cargarJugadores(), db.doc(`groups/${gid}`).get(), db.precargar(`groups/${gid}/partidos`,wk+"_"), db.precargar(`groups/${gid}/reservas`,wk+"_")]);
   const nom=r=>jugadores[r]?nj(jugadores[r]):(r||'--');
   const cal=fechasSemana(wk);
   const horariosList=(gSnapR.exists?gSnapR.data().horarios:null)||[];
   let html="";
   for(const diaBase of DIAS){
     const cLabelBase=cal.find(c=>c.nombre===diaBase).label;
-    const sesiones=horariosList.length?horariosList.map((h,hi)=>({dia:`${diaBase}__${hi}`,cLabel:`${cLabelBase} · ${h}`,hi})):[{dia:diaBase,cLabel:cLabelBase,hi:-1}];
-    for(const {dia,cLabel,hi} of sesiones){
-    if(!isAdmin && !sesionActiva(cal[DIAS.indexOf(diaBase)],hi,horariosList)) continue;
+    const resD=await db.doc(`groups/${gid}/reservas/${wk}_${diaKey(diaBase)}`).get();
+    const sesiones=sesionesDia(diaBase,resD.exists?resD.data():{},horariosList).map(x=>({dia:x.sesion,hora:x.hora,cLabel:x.hora?`${cLabelBase} · ${x.hora}${x.otra?' (otra hora)':''}`:cLabelBase}));
+    for(const {dia,cLabel,hora} of sesiones){
+    if(!isAdmin && !sesionActiva(cal[DIAS.indexOf(diaBase)],hora)) continue;
     const ps=await db.doc(`groups/${gid}/partidos/${wk}_${diaKey(dia)}`).get();
     if(!ps.exists || !(ps.data().parejas||[]).length) continue;
     const pdata=ps.data();
