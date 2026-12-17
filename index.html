@@ -187,13 +187,21 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .res-c input[type=checkbox]{width:22px;height:22px;margin:0}
 select.res-sel{width:auto;min-width:68px;margin:0;padding:5px 6px;font-size:13px}
 select.res-sel.on{background:#e5ff00;color:#062a4d;font-weight:800;border-color:#eaff33}
+
+/* ---- Hora de inscripción (vista del administrador) ---- */
+.insc-lista{margin-top:6px;font-size:13px}
+.insc-fila{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-bottom:1px dashed rgba(255,255,255,.14)}
+.insc-fila span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.insc-hora{flex:0 0 auto;color:#e5ff00;font-variant-numeric:tabular-nums}
+.insc-tit{font-size:11px;font-weight:800;opacity:.75;text-transform:uppercase;letter-spacing:.04em}
+.insc-tit .insc-hora,.insc-tit span:last-child{color:inherit}
 </style>
 </head>
 <body>
 <div id="barra-superior">
 <header>
 <picture><source srcset="logo-padnet.webp" type="image/webp"><img src="logo-padnet.png" width="660" height="299" alt="PADNET" style="height:68px;width:auto;display:block;transform:scaleX(1.38);transform-origin:left center"></picture>
-<div style="flex:0 1 auto;min-width:0;max-width:62%;margin-left:auto;text-align:right"><div id="ginfo" class="msg"></div><div class="msg" style="font-size:10px;opacity:.6">v2026-10-10-dis43</div></div>
+<div style="flex:0 1 auto;min-width:0;max-width:62%;margin-left:auto;text-align:right"><div id="ginfo" class="msg"></div><div class="msg" style="font-size:10px;opacity:.6">v2026-10-10-dis44</div></div>
 </header>
 <nav id="nav"></nav>
 </div>
@@ -657,6 +665,11 @@ async function contarJugadores(){   // número de jugadores del grupo SIN los co
   const qs=await db.collection(`groups/${gid}/jugadores`).get();
   return qs.docs.filter(d=>!esComodin(d.data().rut)).length;
 }
+// ---- Hora de inscripción (solo la ve el administrador) ----
+// reserva.inscritoEn[rut] = { "<n° de horario>" | "o" (otra hora) | "d" (día, grupos sin horarios) : milisegundos }
+// Se guarda la PRIMERA vez que el jugador se anota en esa opción; si la cambia o la quita, se registra de nuevo.
+const claveInsc=sesion=>{ const h=String(sesion).split("__")[1]; return h===undefined?"d":(h[0]==="o"?"o":h); };
+function fechaInsc(ts){ return ts?new Date(ts).toLocaleString("es-CL",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).replace(",",""):""; }
 // ---- Sesiones de un día: los horarios del grupo y, además, las "otras horas" que proponen los jugadores ----
 // Una otra hora se identifica como "o" + HHMM (20:30 -> "Lunes__o2030"). Quienes proponen la misma hora juegan juntos.
 const idOtraHora=h=>"o"+String(h).replace(":","");
@@ -680,19 +693,21 @@ async function leerSesion(wk,sesion){
   return {dia,hi,otraH,nHor,ref,r,ruts,hm,ot,enSesion};
 }
 async function ajustarReservaSesion(wk,sesion,{quitar,agregar}){
-  const S=await leerSesion(wk,sesion); let ruts=[...S.ruts]; const hm={...S.hm}, ot={...S.ot};
+  const S=await leerSesion(wk,sesion); let ruts=[...S.ruts]; const hm={...S.hm}, ot={...S.ot}, ins={...(S.r.inscritoEn||{})}, k=claveInsc(sesion);
   const sigueInscrito=x=>(hm[x]||[]).some(Boolean)||!!ot[x];
   if(quitar){
     if(S.otraH) delete ot[quitar];
     else if(S.hi>=0 && S.nHor>0){ const arr=(hm[quitar]||[]).slice(); while(arr.length<S.nHor) arr.push(false); arr[S.hi]=false; hm[quitar]=arr; }
-    if(!(S.nHor>0) || !sigueInscrito(quitar)){ ruts=ruts.filter(x=>x!==quitar); delete hm[quitar]; delete ot[quitar]; }
+    if(ins[quitar]){ ins[quitar]={...ins[quitar]}; delete ins[quitar][k]; }
+    if(!(S.nHor>0) || !sigueInscrito(quitar)){ ruts=ruts.filter(x=>x!==quitar); delete hm[quitar]; delete ot[quitar]; delete ins[quitar]; }
   }
   if(agregar){
     if(!ruts.includes(agregar)) ruts.push(agregar);
     if(S.otraH) ot[agregar]=S.otraH;
     else if(S.hi>=0 && S.nHor>0){ const arr=(hm[agregar]||[]).slice(); while(arr.length<S.nHor) arr.push(false); arr[S.hi]=true; hm[agregar]=arr; }
+    ins[agregar]={...(ins[agregar]||{}),[k]:(ins[agregar]||{})[k]||Date.now()};
   }
-  await S.ref.set({...S.r,dia:S.r.dia||S.dia,ruts,horarios:hm,otraHora:ot});
+  await S.ref.set({...S.r,dia:S.r.dia||S.dia,ruts,horarios:hm,otraHora:ot,inscritoEn:ins});
 }
 function comodinesSesionHtml(wk,sesion,ruts){
   const b=Object.keys(COMODINES).map(r=>{ const dentro=ruts.includes(r);
@@ -1253,11 +1268,16 @@ async function renderReservas(){
       :`<div class="res-grid" style="grid-template-columns:minmax(0,1fr) auto">${cal.map((c,i)=>`<label class="res-dia" for="dia-${i}">${c.label}</label><label class="res-c"><input type="checkbox" id="dia-${i}" ${my[i]?'checked':''}></label>`).join("")}</div>`}
       <button class="btn" onclick="guardarReserva('${wk}')">Guardar mi disponibilidad</button><div id="r-msg" class="err"></div></div>`;
   }
-  function renderSesionHtml(wk,sesion,label,ruts,jugadores,isAdmin){
+  function renderSesionHtml(wk,sesion,label,ruts,jugadores,isAdmin,inscritoEn){
     const n=ruts.length;
     const cupo=n>=16?16:n>=12?12:n>=8?8:n>=4?4:0;
     const tipo=cupo?TIPOS[cupo]:null;
     const nombres=ruts.map(r=>jugadores[r]?`${nj(jugadores[r])} (${jugadores[r].posicion})`:r);
+    // Solo el administrador ve cuándo se inscribió cada jugador
+    const k=claveInsc(sesion), insc=inscritoEn||{};
+    // en orden de inscripción (los anteriores a este registro, sin hora, al final)
+    const listaAdmin=ruts.map((r,i)=>({n:nombres[i],t:(insc[r]||{})[k]||0})).sort((a,b)=>(a.t||Infinity)-(b.t||Infinity))
+      .map(x=>`<div class="insc-fila"><span>${escHtml(x.n)}</span><span class="insc-hora">${x.t?fechaInsc(x.t):'sin registro'}</span></div>`).join("");
     return (async()=>{
       const partSnap=await db.doc(`groups/${gid}/partidos/${wk}_${diaKey(sesion)}`).get();
       const pdata=partSnap.exists?partSnap.data():{};
@@ -1265,7 +1285,7 @@ async function renderReservas(){
       const parejas=pdata.parejas||[];
       let out=`<div class="day"><b>${label}</b> — ${n} jugador(es) ${tipo?`<span class="tag">${tipo}</span>`:''} ${activo?`<span class="tag">Activado${pdata.modalidad==='grupal'?' · Grupal':''}</span>`:''}
         ${isAdmin && (activo||parejas.length)?`<button class="btn del" style="padding:3px 8px;margin-left:6px" onclick="borrarDia('${wk}','${sesion}')">Borrar resultados</button>`:''}
-        <div class="msg">${nombres.join(", ")||'Sin inscritos'}</div>`;
+        ${isAdmin&&ruts.length?`<div class="insc-lista"><div class="insc-fila insc-tit"><span>Jugador</span><span>Inscrito el</span></div>${listaAdmin}</div>`:`<div class="msg">${nombres.join(", ")||'Sin inscritos'}</div>`}`;
       if(isAdmin) out+=comodinesSesionHtml(wk,sesion,ruts);
       if(isAdmin && tipo && !activo){
         if(tipo==='Cuadrangular'||tipo==='Octogonal'||tipo==='Hexagonal'){
@@ -1304,11 +1324,11 @@ async function renderReservas(){
     const ruts=rs.exists?(rs.data().ruts||[]):[];
     const horMapDia=(rs.exists && rs.data().horarios)||{};
     if(horarios.length===0){
-      if(ruts.length>0) diasHtml+=await renderSesionHtml(wk,dia,cLabel,ruts,jugadores,isAdmin);
+      if(ruts.length>0) diasHtml+=await renderSesionHtml(wk,dia,cLabel,ruts,jugadores,isAdmin,rs.exists?rs.data().inscritoEn:null);
     } else {
       const bloquesHor=[];
       for(const se of sesionesDia(dia,rs.exists?rs.data():{},horarios)){
-        if(se.ruts.length>0) bloquesHor.push(await renderSesionHtml(wk,se.sesion,se.otra?`${se.hora} (otra hora)`:se.hora,se.ruts,jugadores,isAdmin));
+        if(se.ruts.length>0) bloquesHor.push(await renderSesionHtml(wk,se.sesion,se.otra?`${se.hora} (otra hora)`:se.hora,se.ruts,jugadores,isAdmin,rs.exists?rs.data().inscritoEn:null));
       }
       if(bloquesHor.length){
         diasHtml+=`<div class="msg" style="margin:10px 0 2px;font-weight:700">${cLabel}</div>`+bloquesHor.join("");
@@ -1335,14 +1355,25 @@ async function guardarReserva(wk){
     let ruts=cur.exists?(cur.data().ruts||[]):[];
     let horariosMap=cur.exists?{...(cur.data().horarios||{})}:{};
     const otraMap=cur.exists?{...(cur.data().otraHora||{})}:{};
+    const inscMap=cur.exists?{...(cur.data().inscritoEn||{})}:{};
+    // Hora de inscripción: se conserva la de cada opción que ya tenía marcada; las nuevas llevan la hora actual
+    const antes=inscMap[me.rut]||{}, estaba=ruts.includes(me.rut), horAntes=horariosMap[me.rut]||[], otraAntes=otraMap[me.rut]||"", ahora=Date.now();
+    const nuevoInsc={};
+    if(checked){
+      if(nHor>0){
+        sel.forEach((v,h)=>{ if(v) nuevoInsc[h]=(estaba&&horAntes[h]===true&&antes[h])||ahora; });
+        if(otra) nuevoInsc.o=(estaba&&otraAntes===otra&&antes.o)||ahora;
+      } else nuevoInsc.d=(estaba&&antes.d)||ahora;
+    }
     ruts=ruts.filter(r=>r!==me.rut);
-    delete horariosMap[me.rut]; delete otraMap[me.rut];
+    delete horariosMap[me.rut]; delete otraMap[me.rut]; delete inscMap[me.rut];
     if(checked){
       ruts.push(me.rut);
       horariosMap[me.rut]=sel;
       if(otra) otraMap[me.rut]=otra;
+      inscMap[me.rut]=nuevoInsc;
     }
-    await ref.set({...(cur.exists?cur.data():{}),dia,ruts,horarios:horariosMap,otraHora:otraMap});
+    await ref.set({...(cur.exists?cur.data():{}),dia,ruts,horarios:horariosMap,otraHora:otraMap,inscritoEn:inscMap});
   }
   render();
 }
